@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 
-from . import archive_logic
+from . import archive_logic, backlog_logic, timeutil
 from .db import DEFAULT_DB_PATH, Archive
 
 MINUTE_PER_HOUR = archive_logic.MINUTE_PER_HOUR
@@ -82,6 +82,22 @@ class ArchivedHour(BaseModel):
     updated_at: str
 
 
+class NoHistoryInterval(BaseModel):
+    start: str
+    end: str
+
+
+class BacklogReview(BaseModel):
+    cold_room: str
+    due_hours: Window
+    review_window: Window
+    history_start: str
+    no_history_intervals: list[NoHistoryInterval]
+    peak_minutes: int
+    peak_at: str | None
+    missing_minute_seconds: int
+
+
 # -------------------------------------------------------------------- helpers
 def to_minute(dt: datetime) -> int:
     """Absolute minute index (UTC) of a datetime; caller has already normalised."""
@@ -126,6 +142,38 @@ def parse_window_param(raw: str, name: str) -> int:
     return to_minute(dt)
 
 
+def parse_second_param(raw: str, name: str) -> int:
+    """Accept an ISO-8601 UTC instant (whole second) or an epoch second."""
+    text = raw.strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422, detail=f"{name} is not a valid ISO-8601 time"
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    if dt.microsecond:
+        raise HTTPException(
+            status_code=422, detail=f"{name} must be a whole second"
+        )
+    return int(dt.timestamp())
+
+
+def second_to_iso(second: int) -> str:
+    return (
+        datetime.fromtimestamp(second, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
 def get_archive(request: Request) -> Archive:
     return request.app.state.archive
 
@@ -139,8 +187,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Cold room archive API",
-    version="1.0.0",
-    description="Archive and query minute-level over-temperature history for one cold room.",
+    version="1.1.0",
+    description="Archive, query and review minute-level monitoring history for one cold room.",
     lifespan=lifespan,
 )
 
@@ -163,25 +211,34 @@ def submit_hour(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    commit_second = timeutil.utc_now_second()
     with archive.write_transaction() as conn:
         existing = conn.execute(
             "SELECT revision FROM hour_archive WHERE cold_room=? AND hour_start=?",
             (report.cold_room, hour_start),
         ).fetchone()
         replaced = existing is not None
+        revision = (existing["revision"] + 1) if replaced else 1
         # A re-report replaces the whole hour in the same transaction.  If the
-        # transaction does not commit, the old row remains in force.
+        # transaction does not commit, the old row remains in force and no
+        # ledger entry is written either, so a failed re-report cannot move the
+        # backlog.
         conn.execute(
             "INSERT OR REPLACE INTO hour_archive "
             "(cold_room, hour_start, statuses, revision, updated_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (
-                report.cold_room,
-                hour_start,
-                statuses,
-                (existing["revision"] + 1) if replaced else 1,
-                now,
-            ),
+            (report.cold_room, hour_start, statuses, revision, now),
+        )
+        # Ledger bookkeeping commits together with the hour archive; several
+        # commits in one wall-clock second keep insertion order, and review
+        # folds them as last-commit-wins.
+        archive.append_ledger(
+            conn,
+            cold_room=report.cold_room,
+            hour_start=hour_start,
+            commit_second=commit_second,
+            missing_minutes=statuses.count("M"),
+            revision=revision,
         )
         revision_row = conn.execute(
             "SELECT revision FROM hour_archive WHERE cold_room=? AND hour_start=?",
@@ -265,4 +322,85 @@ def query_window(
         over_minutes=result.over_minutes,
         missing_minutes=result.missing_minutes,
         longest_run=result.longest_run,
+    )
+
+
+@app.get("/review/backlog", response_model=BacklogReview)
+def review_backlog(
+    cold_room: str = Query(..., min_length=1, max_length=64),
+    due_start: str = Query(
+        ..., description="first due hour, inclusive (whole hour, UTC)"
+    ),
+    due_end: str = Query(
+        ..., description="one past the last due hour, exclusive (whole hour, UTC)"
+    ),
+    review_start: str = Query(
+        ..., description="review window start, inclusive (UTC whole second)"
+    ),
+    review_end: str = Query(
+        ..., description="review window end, exclusive (UTC whole second)"
+    ),
+    archive: Archive = Depends(get_archive),
+) -> BacklogReview:
+    """Reconstruct the missing-report backlog over a past period.
+
+    Due hours count only after they end; an unreported hour is 60 missing
+    minutes and an archived hour is missing as many minutes as it carries ``M``.
+    Ledger commits are replayed by UTC second, last commit of a second wins, so
+    catching an hour up lowers the backlog and a later degraded re-report can
+    raise it again.  One review always reads a single committed snapshot; the
+    window before review was first enabled is returned as no-history.
+    """
+    due_start_minute = parse_window_param(due_start, "due_start")
+    due_end_minute = parse_window_param(due_end, "due_end")
+    if due_end_minute <= due_start_minute:
+        raise HTTPException(status_code=422, detail="due_end must be after due_start")
+    if (due_end_minute - due_start_minute) // MINUTE_PER_HOUR > MAX_WINDOW_HOURS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"due-hour range exceeds {MAX_WINDOW_HOURS} hours",
+        )
+
+    start_second = parse_second_param(review_start, "review_start")
+    end_second = parse_second_param(review_end, "review_end")
+    if end_second <= start_second:
+        raise HTTPException(
+            status_code=422, detail="review_end must be after review_start"
+        )
+
+    try:
+        result = backlog_logic.evaluate_backlog(
+            archive,
+            cold_room,
+            due_start_minute,
+            due_end_minute,
+            start_second,
+            end_second,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    return BacklogReview(
+        cold_room=cold_room,
+        due_hours=Window(
+            start=minute_to_iso(result.due_hours[0]),
+            end=minute_to_iso(result.due_hours[1]),
+            minutes=result.due_hours[1] - result.due_hours[0],
+        ),
+        review_window=Window(
+            start=second_to_iso(result.review_window[0]),
+            end=second_to_iso(result.review_window[1]),
+            minutes=result.review_window[1] - result.review_window[0],
+        ),
+        history_start=second_to_iso(result.history_start),
+        no_history_intervals=[
+            NoHistoryInterval(
+                start=second_to_iso(interval.start),
+                end=second_to_iso(interval.end),
+            )
+            for interval in result.no_history_intervals
+        ],
+        peak_minutes=result.peak_minutes,
+        peak_at=second_to_iso(result.peak_at) if result.peak_at is not None else None,
+        missing_minute_seconds=result.missing_minute_seconds,
     )

@@ -156,3 +156,125 @@ curl -sS 'http://localhost:8000/archive/hours?cold_room=room-a&hour_start=2026-0
 - Fewer/more than 60 statuses, or an unknown status letter → HTTP 422; the
   previously committed hour is untouched.
 - Query with a non-whole-hour or reversed window → HTTP 422.
+
+## 6. Backlog review (`/review/backlog`)
+
+Reconstructs the missing-report backlog a quality inspector would have seen
+during a past period.  Two half-open ranges are supplied:
+
+- `due_start` / `due_end`: the whole-hour range that *should have been
+  reported*, inclusive start, exclusive end (UTC whole hours or epoch minutes);
+- `review_start` / `review_end`: the elapsed UTC interval the review covers,
+  inclusive start, exclusive end (UTC whole seconds; epoch seconds or ISO-8601).
+
+Rules: a due hour only counts after it ends; an hour never archived at that
+instant is 60 missing minutes, otherwise its `M` count applies.  Commits are
+bookkept by UTC second, and when several commits land in the same second the
+state **after the last commit** wins.  Catching an hour up lowers the backlog;
+a later degraded re-report raises it again; a failed re-report never reaches
+the ledger.
+
+The response gives the peak backlog, the first second it was reached, and
+`missing_minute_seconds` = the sum over every segment of
+`backlog minutes × segment duration in seconds`.
+
+### Catch-up then re-missing, step by step
+
+Let the review window be `[T0, T0+60)` and let the previous whole hour already
+be due but unreported (60 missing minutes at the window start).
+
+```bash
+# at about T0+10s: catch the overdue hour up completely -> backlog 60 -> 0
+curl -sS -X POST http://localhost:8000/archive/hours \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "cold_room": "room-a",
+    "hour_start": "2026-01-01T00:00:00Z",
+    "statuses": ["N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N"]
+  }'
+
+# at about T0+30s: re-report the same hour with 5 missing minutes -> 0 -> 5
+curl -sS -X POST http://localhost:8000/archive/hours \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "cold_room": "room-a",
+    "hour_start": "2026-01-01T00:00:00Z",
+    "statuses": ["M","M","M","M","M",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N",
+                 "N","N","N","N","N","N","N","N","N","N"]
+  }'
+```
+
+After the window elapses (epoch seconds shown for clarity; ISO-8601 instants
+work too):
+
+```bash
+curl -sS 'http://localhost:8000/review/backlog?cold_room=room-a'\
+'&due_start=2026-01-01T00:00:00Z&due_end=2026-01-01T02:00:00Z'\
+'&review_start=<T0>&review_end=<T0+60>'
+```
+
+With commits exactly at `T0+10` and `T0+30` the levels are
+`60` for 10 s, `0` for 20 s, `5` for 30 s, so:
+
+```json
+{
+  "cold_room": "room-a",
+  "due_hours": {
+    "start": "2026-01-01T00:00:00Z",
+    "end": "2026-01-01T02:00:00Z",
+    "minutes": 120
+  },
+  "review_window": { "start": "<T0 iso>", "end": "<T0+60 iso>", "minutes": 60 },
+  "history_start": "<enablement iso>",
+  "no_history_intervals": [],
+  "peak_minutes": 60,
+  "peak_at": "<T0 iso>",
+  "missing_minute_seconds": 750
+}
+```
+
+`750 = 60×10 + 0×20 + 5×30`.  A fully runnable version that records the real
+commit seconds (so scheduling jitter cannot skew the arithmetic) and asserts
+the result is `examples/backlog_demo.sh`:
+
+```bash
+BASE=http://localhost:8000 bash examples/backlog_demo.sh
+```
+
+### No-history intervals on an older database
+
+Review bookkeeping starts the first time backlog review is enabled for a
+database; hours already archived then become the baseline and the marker
+survives restarts.  Any part of a review window before that second is returned
+in `no_history_intervals`, excluded from the totals, with `peak_at` set to
+`null` when the whole window predates history:
+
+```json
+{
+  "history_start": "2026-01-01T00:00:00Z",
+  "no_history_intervals": [
+    { "start": "2025-12-31T23:00:00Z", "end": "2026-01-01T00:00:00Z" }
+  ],
+  "peak_minutes": 0,
+  "peak_at": null,
+  "missing_minute_seconds": 0
+}
+```
+
+### Review failure paths
+
+- Reversed or non-whole-hour due range, a reversed review range, a non-whole-
+  second instant, or a due range over `COLDROOM_MAX_WINDOW_HOURS` → HTTP 422.
+- A review reads one committed snapshot; hours re-reported while it runs either
+  are visible throughout or not at all.
+
