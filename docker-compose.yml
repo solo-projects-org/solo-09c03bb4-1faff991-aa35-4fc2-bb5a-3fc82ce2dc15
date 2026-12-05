@@ -1,0 +1,24 @@
+services:
+  coldroom:
+    build: .
+    image: coldroom-archive:local
+    ports:
+      - "${COLDROOM_PORT:-8000}:8000"
+    environment:
+      COLDROOM_DB_PATH: /data/coldroom.sqlite3
+    volumes:
+      - coldroom-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz').read()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  coldroom-data:
